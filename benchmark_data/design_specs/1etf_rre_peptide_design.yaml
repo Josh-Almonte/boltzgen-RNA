@@ -1,0 +1,20 @@
+# Fast RNA-peptide benchmark design specification:
+# De novo linear peptide (14..20 aa) targeting the HIV-1 RRE IIB Rev-binding internal loop (PDB 1ETF, chain A).
+# Note: BoltzGen file binding_types uses 1-based label_seq_id indices along chain A:
+#   4..10  -> auth C44..G50
+#   21..30 -> auth U66..A75
+entities:
+  - protein:
+      id: P
+      sequence: 14..20
+
+  - file:
+      path: ../raw_cifs/1ETF.cif
+      include:
+        - chain:
+            id: A
+      binding_types:
+        - chain:
+            id: A
+            binding: 4..10,21..30
+      structure_groups: "all"

@@ -1,6 +1,6 @@
 # Nucleo RNA–Peptide Refolding Backend
 
-BoltzGen supports [Nucleo](https://github.com/bytedance/nucleo) as an alternative
+BoltzGen supports [Nucleo](https://github.com/RNA-Structure-AI-HHMI/nucleo) as an alternative
 complex refolding backend (`--folding_backend nucleo`) alongside stock Boltz-2
 (`--folding_backend boltz2`) for linear canonical RNA–peptide (and RNA–protein)
 design and evaluation workflows.
@@ -52,18 +52,19 @@ Key architectural properties:
 ### 1. Environment Variables (Optional Convenience)
 
 ```bash
-export BOLTZGEN_NUCLEO_PYTHON=/home/joshalmonte/projects/bg_nucleo/.venv-nucleo/bin/python
-export BOLTZGEN_NUCLEO_REPO=/home/joshalmonte/projects/bg_nucleo/nucleo
-export BOLTZGEN_NUCLEO_CHECKPOINT_DIR=/home/joshalmonte/projects/bg_nucleo/nucleo/checkpoints
+export BOLTZGEN_NUCLEO_PYTHON=/path/to/.venv-nucleo/bin/python
+export BOLTZGEN_NUCLEO_REPO=/path/to/nucleo
+export BOLTZGEN_NUCLEO_CHECKPOINT_DIR=/path/to/nucleo/release_data/checkpoints
 ```
 
 All three can also be passed explicitly via `--nucleo_python`, `--nucleo_repo`,
-and `--nucleo_checkpoint_dir`.
+and `--nucleo_checkpoint_dir`, or left unset when `.venv-nucleo/` and `nucleo/`
+(with `release_data/checkpoints/`) live alongside this repository.
 
 ### 2. Generate Saved Designs Once (Design + Inverse Folding)
 
 ```bash
-boltzgen run /home/joshalmonte/projects/bg_nucleo/benchmark_data/design_specs/1etf_rre_peptide_design.yaml \
+boltzgen run benchmark_data/design_specs/1etf_rre_peptide_design.yaml \
   --output runs/1etf_base \
   --protocol peptide-anything \
   --num_designs 20 \
@@ -121,7 +122,7 @@ pocket (PDB `7EZ0`, `label_asym_id` `A` / `auth_asym_id` `N`, residues `U107`,
 `A261–A265` including `G264`, `A306`, `U310–G312`) is included at:
 
 ```bash
-boltzgen run /home/joshalmonte/projects/bg_nucleo/benchmark_data/design_specs/7ez0_tetrahymena_g_pocket_design.yaml \
+boltzgen run benchmark_data/design_specs/7ez0_tetrahymena_g_pocket_design.yaml \
   --output runs/7ez0_base \
   --protocol peptide-anything \
   --num_designs 50 \
@@ -160,7 +161,7 @@ and Nucleo `nucleo_post_casp`'s `2025-06-30` training cutoffs):
 
 ```bash
 python scripts/eval_rna_peptide_backends.py prepare-experimental \
-  --manifest /home/joshalmonte/projects/bg_nucleo/benchmark_data/panel_manifest.json \
+  --manifest benchmark_data/panel_manifest.json \
   --categories post_cutoff_experimental \
   --out_dir runs/post_cutoff_panel
 

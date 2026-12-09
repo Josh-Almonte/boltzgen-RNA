@@ -1,0 +1,24 @@
+# Motivating target design specification:
+# De novo linear peptide (12..20 aa) targeting the catalytic guanosine-binding pocket
+# of the apo L-21 ScaI Tetrahymena thermophila group I ribozyme (PDB 7EZ0, label_asym_id A / auth_asym_id N, 387 nt).
+# Note: BoltzGen file entities select chains by mmCIF label_asym_id (A in 7EZ0.cif) and binding_types uses
+# 1-based label_seq_id indices along the RNA chain (auth_seq_id = label_seq_id + 21):
+#   86       -> auth U107
+#   240..244 -> auth A261, C262, A263, G264, A265 (P7 guanosine-binding core)
+#   285      -> auth A306 (J8/7)
+#   289..291 -> auth U310, C311, G312 (P7 partner strand to G264)
+entities:
+  - protein:
+      id: P
+      sequence: 12..20
+
+  - file:
+      path: ../raw_cifs/7EZ0.cif
+      include:
+        - chain:
+            id: A
+      binding_types:
+        - chain:
+            id: A
+            binding: 86,240..244,285,289..291
+      structure_groups: "all"

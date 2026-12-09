@@ -173,6 +173,28 @@ The current BoltzGen design and Boltz2 refolding inference loaders use a single 
 See [multichain sequence analysis](docs/sequence-analysis.md) for per-chain
 metrics, aggregation, liability defaults, and report conventions.
 
+# Nucleo RNA–Peptide Refolding Backend
+
+This branch adds [Nucleo](https://github.com/RNA-Structure-AI-HHMI/nucleo) as an alternative complex refolding backend (`--folding_backend nucleo`) alongside stock Boltz-2 (`--folding_backend boltz2`) for linear canonical RNA–peptide and RNA–protein design and evaluation workflows, together with shared refolded site-aware structural scoring (`--site_residues`, `--site_contact_cutoff`) and non-destructive paired refolding from saved designs (`--input_designs`).
+
+Quick example (after generating inverse-folded designs once from `benchmark_data/design_specs/1etf_rre_peptide_design.yaml`):
+
+```bash
+boltzgen run \
+  --input_designs runs/1etf_base/intermediate_designs_inverse_folded \
+  --output runs/1etf_nucleo \
+  --protocol peptide-anything \
+  --folding_backend nucleo \
+  --nucleo_model_name nucleo_post_casp \
+  --budget 10 \
+  --site_residues "A:4-10,21-30"
+```
+
+- **Full guide, architecture, and evaluation commands:** [docs/nucleo_refolding.md](docs/nucleo_refolding.md)
+- **Curated RNA–peptide/protein benchmark panel & design specs:** [benchmark_data/panel_manifest.json](benchmark_data/panel_manifest.json) (`benchmark_data/design_specs/`, `benchmark_data/raw_cifs/`)
+- **Paired backend verification & comparison CLI:** [scripts/eval_rna_peptide_backends.py](scripts/eval_rna_peptide_backends.py)
+
+
 
 
 # How to make a design specification .yaml
@@ -474,6 +496,14 @@ The `boltzgen run` command executes the BoltzGen binder design pipeline. Here ar
 ### Folding and Affinity Prediction
 - `--folding_checkpoint FOLDING_CHECKPOINT` - Path to the folding checkpoint. Default: `huggingface:boltzgen/boltz2_conf_final:boltz2_conf_final.ckpt`
 - `--affinity_checkpoint AFFINITY_CHECKPOINT` - Path to the affinity predictor checkpoint. Default: `huggingface:boltzgen/boltz2_affinity:boltz2_aff.ckpt`
+- `--folding_backend {boltz2,nucleo}` - Complex refolding backend. Default: `boltz2`. Selecting `nucleo` automatically enables `--skip_esmfold2`.
+- `--input_designs INPUT_DESIGNS` - Non-destructively stage saved inverse-folded designs (`*.cif`/`*.pdb`, `*.npz`) into `--output` and start directly at `folding`.
+- `--skip_esmfold2` - Skip ESMFold2 scoring (automatically enabled when `--folding_backend nucleo`).
+- `--nucleo_python NUCLEO_PYTHON`, `--nucleo_repo NUCLEO_REPO`, `--nucleo_checkpoint_dir NUCLEO_CHECKPOINT_DIR` - Paths for the isolated Nucleo Python runtime, repository checkout, and checkpoint directory (auto-detected or configured via `BOLTZGEN_NUCLEO_*` env vars).
+- `--nucleo_model_name NUCLEO_MODEL_NAME` - Nucleo checkpoint stem name. Default: `nucleo_post_casp`.
+- `--nucleo_seed NUCLEO_SEED`, `--nucleo_num_samples NUCLEO_NUM_SAMPLES` - Random seed (`101`) and diffusion sample count (`1`) for Nucleo refolding.
+- `--nucleo_use_msa {true,false}`, `--nucleo_rna_msa CHAIN=PATH` - Optional per-chain RNA `.a3m` MSA support in Nucleo (default: `false` for single-sequence parity).
+- `--site_residues SITE_RESIDUES`, `--site_contact_cutoff SITE_CONTACT_CUTOFF` - Target RNA site specification (e.g., `"A:4-10,21-30"`) and heavy-atom contact cutoff in Å (`5.0`) for refolded site-aware scoring. See [docs/nucleo_refolding.md](docs/nucleo_refolding.md).
 
 ### Filtering
 - `--budget BUDGET` - How many designs should be in the final diversity optimized set. This is used in the filtering step.
