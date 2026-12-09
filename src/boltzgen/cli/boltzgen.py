@@ -29,6 +29,7 @@ from boltzgen.utils.quiet import quiet_startup
 quiet_startup()
 
 import collections
+import json
 import huggingface_hub
 import huggingface_hub.constants
 import argparse
@@ -226,6 +227,13 @@ def add_configure_arguments(
         help="Reuse existing results across all steps. Generate only as many new designs are "
         "needed to achieve the specified total number of designs.",
     )
+    p.add_argument(
+        "--input_designs",
+        type=Path,
+        default=None,
+        help="Path to an existing saved design directory (e.g., prev_run/intermediate_designs_inverse_folded). "
+        "Stages designs into the new output directory without modifying the source and starts directly at folding.",
+    )
 
     # Design configuration options
     p = parser.add_argument_group("design")
@@ -325,6 +333,79 @@ def add_configure_arguments(
 
     # Folding and affinity prediction configuration options
     p = parser.add_argument_group("folding and affinity prediction")
+    p.add_argument(
+        "--folding_backend",
+        choices=["boltz2", "nucleo"],
+        default="boltz2",
+        help="Refolding backend to use for the folding step. Default: %(default)s",
+    )
+    p.add_argument(
+        "--nucleo_python",
+        default=os.environ.get("BOLTZGEN_NUCLEO_PYTHON"),
+        help="Path to Python interpreter for Nucleo refolding runtime. "
+        "Default: $BOLTZGEN_NUCLEO_PYTHON.",
+    )
+    p.add_argument(
+        "--nucleo_repo",
+        default=os.environ.get("BOLTZGEN_NUCLEO_REPO"),
+        help="Path to Nucleo repository checkout. Default: $BOLTZGEN_NUCLEO_REPO.",
+    )
+    p.add_argument(
+        "--nucleo_checkpoint_dir",
+        default=os.environ.get("BOLTZGEN_NUCLEO_CHECKPOINT_DIR"),
+        help="Directory containing Nucleo model checkpoints. "
+        "Default: $BOLTZGEN_NUCLEO_CHECKPOINT_DIR.",
+    )
+    p.add_argument(
+        "--nucleo_model_name",
+        type=str,
+        default="nucleo_post_casp",
+        help="Nucleo model name to use for refolding. Default: %(default)s",
+    )
+    p.add_argument(
+        "--nucleo_seed",
+        type=int,
+        default=101,
+        help="Random seed for Nucleo refolding. Default: %(default)s",
+    )
+    p.add_argument(
+        "--nucleo_num_samples",
+        type=int,
+        default=1,
+        help="Number of diffusion samples per design for Nucleo refolding. Default: %(default)s",
+    )
+    p.add_argument(
+        "--nucleo_use_msa",
+        choices=["true", "false"],
+        default="false",
+        help="Whether to enable MSA input for Nucleo refolding. Default: %(default)s",
+    )
+    p.add_argument(
+        "--nucleo_rna_msa",
+        nargs="+",
+        default=None,
+        help="Optional per-chain RNA MSA files for Nucleo in format CHAIN=/abs/path.a3m.",
+    )
+    p.add_argument(
+        "--skip_esmfold2",
+        action="store_true",
+        default=False,
+        help="Skip ESMFold2 scoring step and disable ESMFold2 metrics in analysis/filtering. "
+        "Automatically enabled when --folding_backend nucleo.",
+    )
+    p.add_argument(
+        "--site_residues",
+        type=str,
+        default=None,
+        help="Optional target binding-site residue specification (e.g., 'B:10-18,B:22-25') "
+        "for refolded site-aware structural metrics in analysis.",
+    )
+    p.add_argument(
+        "--site_contact_cutoff",
+        type=float,
+        default=5.0,
+        help="Heavy-atom contact distance cutoff in Angstroms for refolded site metrics. Default: %(default)s",
+    )
     p.add_argument(
         "--esmfold2_python",
         default=os.environ.get("BOLTZGEN_ESMFOLD2_PYTHON"),
@@ -452,9 +533,9 @@ def build_run_parser(subparsers) -> argparse.ArgumentParser:
     group = run_parser.add_argument_group("design specification")
     group.add_argument(
         "design_spec",
-        nargs="+",
+        nargs="*",
         type=Path,
-        help="Path(s) to design specification YAML file(s), or a directory containing prepared configs",
+        help="Path(s) to design specification YAML file(s), or omit when using --input_designs",
     )
     add_configure_arguments(run_parser, output_required=False)
     add_execute_core_arguments(run_parser)
@@ -486,9 +567,9 @@ def build_configure_parser(subparsers) -> argparse.ArgumentParser:
     group = configure_parser.add_argument_group("design specification")
     group.add_argument(
         "design_spec",
-        nargs="+",
+        nargs="*",
         type=Path,
-        help="Path(s) to design specification YAML file(s)",
+        help="Path(s) to design specification YAML file(s), or omit when using --input_designs",
     )
 
     group = configure_parser.add_argument_group("steps to configure")
@@ -707,6 +788,67 @@ def _resolve_inverse_fold_model(args: argparse.Namespace) -> str:
     return inverse_fold_model
 
 
+def parse_nucleo_rna_msa(value_list: list[str] | None) -> dict[str, str] | None:
+    """Parse --nucleo_rna_msa entries in format CHAIN=/abs/path.a3m."""
+    if not value_list:
+        return None
+    rna_msa_map: dict[str, str] = {}
+    for item in value_list:
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid --nucleo_rna_msa entry: '{item}'. Expected format: CHAIN=/abs/path.a3m."
+            )
+        chain_id, msa_path = item.split("=", 1)
+        chain_id = chain_id.strip()
+        msa_path = msa_path.strip()
+        if not chain_id or not msa_path:
+            raise ValueError(
+                f"Invalid --nucleo_rna_msa entry: '{item}'. Both chain ID and path must be non-empty."
+            )
+        rna_msa_map[chain_id] = msa_path
+    return rna_msa_map
+
+
+def stage_input_designs(src_dir: Path, dst_dir: Path) -> Path:
+    """Copy saved design artifacts from src_dir to dst_dir without mutating src_dir.
+
+    Copies top-level design structures (*.cif, *.pdb), metadata (*.npz), and
+    molecules_out_dir/ if present, while excluding prior folding/analysis outputs
+    (fold_out_npz/, refold_cif/, metrics_tmp/, aggregate_metrics_*.csv, etc.).
+    """
+    src = Path(src_dir).expanduser().resolve()
+    dst = Path(dst_dir).expanduser().resolve()
+    if not src.exists() or not src.is_dir():
+        raise FileNotFoundError(f"Input designs directory not found: {src}")
+    if src == dst:
+        raise ValueError(
+            f"Output staging directory ({dst}) must differ from --input_designs ({src}) "
+            "to avoid modifying source designs in place."
+        )
+
+    dst.mkdir(parents=True, exist_ok=True)
+    staged_structures = 0
+    for entry in sorted(src.iterdir()):
+        if not entry.is_file():
+            continue
+        suffix = entry.suffix.lower()
+        if suffix in {".cif", ".pdb", ".npz"}:
+            shutil.copy2(entry, dst / entry.name)
+            if suffix in {".cif", ".pdb"} and not entry.stem.endswith("_native"):
+                staged_structures += 1
+
+    if staged_structures == 0:
+        raise ValueError(
+            f"No design structure files (*.cif or *.pdb) found in --input_designs: {src}"
+        )
+
+    molecules_src = src / const.molecules_dirname
+    if molecules_src.is_dir():
+        shutil.copytree(molecules_src, dst / const.molecules_dirname, dirs_exist_ok=True)
+
+    return dst
+
+
 def configure_command(args: argparse.Namespace) -> None:
     """
     Generate **resolved per-step YAML configuration files** for the binder-design pipeline.
@@ -726,9 +868,16 @@ def configure_command(args: argparse.Namespace) -> None:
     Usually this is executed by `boltzgen run ...` but it can be used like:
         $ boltzgen configure path/to/design.yaml --output out_dir --protocol peptide-anything
     """
-    _resolve_inverse_fold_model(args)
+    if not args.design_spec and not args.input_designs:
+        raise ValueError("Provide design_spec YAML(s) or --input_designs <dir>.")
+    if args.protocol not in protocol_configs:
+        raise ValueError(
+            f"Invalid protocol: {args.protocol}. Valid protocols: {list(protocol_configs.keys())}"
+        )
+    if not args.input_designs:
+        _resolve_inverse_fold_model(args)
+
     moldir = get_artifact_path(args, args.moldir, repo_type="dataset")
-    mols = load_canonicals(moldir=moldir)
 
     # Setup output directory
     output_dir = args.output
@@ -739,7 +888,18 @@ def configure_command(args: argparse.Namespace) -> None:
         print(f"Creating output directory: {output_dir}")
         output_dir.mkdir(parents=True)
 
-    check_design_specs(args, moldir, mols)
+    if args.design_spec:
+        mols = load_canonicals(moldir=moldir)
+        check_design_specs(args, moldir, mols)
+
+    if args.input_designs is not None:
+        staged_dir = output_dir / (
+            "intermediate_designs"
+            if args.skip_inverse_folding
+            else "intermediate_designs_inverse_folded"
+        )
+        stage_input_designs(args.input_designs, staged_dir)
+        print(f"Staged input designs from {args.input_designs} to {staged_dir}")
 
     pipeline = BinderDesignPipeline(args, moldir)
     if args.steps is not None:
@@ -1022,8 +1182,19 @@ class BinderDesignPipeline:
     """
 
     def __init__(self, args: argparse.Namespace, moldir: Path):
+        if not args.design_spec and not args.input_designs:
+            raise ValueError("Provide design_spec YAML(s) or --input_designs <dir>.")
         protocol = args.protocol
-        use_solublempnn = _resolve_inverse_fold_model(args) == "solublempnn"
+        if protocol not in protocol_configs:
+            raise ValueError(
+                f"Invalid protocol: {protocol}. Valid protocols: {list(protocol_configs.keys())}"
+            )
+        folding_backend = getattr(args, "folding_backend", "boltz2")
+        input_designs = getattr(args, "input_designs", None)
+        skip_esmfold2 = getattr(args, "skip_esmfold2", False)
+        use_solublempnn = (
+            False if input_designs is not None else _resolve_inverse_fold_model(args) == "solublempnn"
+        )
 
         # Handle use_kernels argument
         device_capability = (
@@ -1055,191 +1226,232 @@ class BinderDesignPipeline:
 
         self.steps = []
 
-        # Design generation
-        output_dir = args.output / "intermediate_designs"
-        print(f"Raw designs will be saved to: {output_dir}")
-        diffusion_batch_size = args.diffusion_batch_size
-        if diffusion_batch_size is None:
-            diffusion_batch_size = 1 if args.num_designs < 100 else 10
-        num_batches = math.ceil(args.num_designs / diffusion_batch_size)
-        print(f"Using diffusion batch size: {diffusion_batch_size}")
-        print(f"Number of diffusion batches: {num_batches}")
-
-        # Configure design checkpoint arguments.
-        checkpoint_args = []
-        # First checkpoint is specified differently than others.
-        first_checkpoint_path = get_artifact_path(args, args.design_checkpoints[0])
-        checkpoint_args.append(f"checkpoint={first_checkpoint_path}")
-        if len(args.design_checkpoints) > 1:
-            fraction_per_checkpoint = 1.0 / len(args.design_checkpoints)
-            checkpoint_args.append(
-                f"override.checkpoints.first_checkpoint_num_samples={fraction_per_checkpoint}"
+        if input_designs is not None:
+            output_dir = args.output / (
+                "intermediate_designs"
+                if args.skip_inverse_folding
+                else "intermediate_designs_inverse_folded"
             )
-            checkpoint_args.append(
-                f"override.checkpoints.checkpoint_list=["
-                + ",".join(
-                    f"{{'checkpoint': {{'num_samples': {fraction_per_checkpoint}, 'path': '{get_artifact_path(args, checkpoint)}'}}}}"
-                    for checkpoint in args.design_checkpoints[1:]
-                )
-                + "]"
-            )
-        design_step_and_noise_scale_args = []
-        if args.step_scale is not None:
-            design_step_and_noise_scale_args.append(
-                f"override.diffusion_process_args.step_scale={args.step_scale}"
-            )
-            # Also disable the schedule when applying a fixed step scale
-            design_step_and_noise_scale_args.append(
-                f"override.step_scale_schedule=null"
-            )
-        if args.noise_scale is not None:
-            design_step_and_noise_scale_args.append(
-                f"override.diffusion_process_args.noise_scale={args.noise_scale}"
-            )
-            design_step_and_noise_scale_args.append(
-                f"override.noise_scale_schedule=null"
-            )
-
-        inverse_fold_model_args = []
-        if args.only_inverse_fold or not args.skip_inverse_folding:
-            inverse_fold_avoid = (
-                args.inverse_fold_avoid
-                if args.inverse_fold_avoid is not None
-                else (
-                    "C"
-                    if protocol
-                    in ["peptide-anything", "nanobody-anything", "antibody-anything"]
-                    else ""
-                )
-            )
-            exclude_residues = [
-                const.prot_letter_to_token[letter] for letter in inverse_fold_avoid
-            ]
-            restriction = f"[{', '.join(exclude_residues)}]"
-            if use_solublempnn:
-                inverse_fold_model_args = [
-                    f"checkpoint={get_artifact_path(args, args.solublempnn_checkpoint)}",
-                    f"sampling_temperature={args.solublempnn_sampling_temperature}",
-                    f"inverse_fold_restriction={restriction}",
-                ]
-            else:
-                inverse_fold_model_args = [
-                    f"checkpoint={get_artifact_path(args, args.inverse_fold_checkpoint)}",
-                    f"override.use_kernels={use_kernels}",
-                    f"override.inverse_fold_args.inverse_fold_restriction={restriction}",
-                ]
-
-        if args.only_inverse_fold:
-            if exclude_residues:
-                print(
-                    f"Inverse fold will avoid the following residues: {exclude_residues}"
-                )
-            print(f"Inverse-folded designs will be saved to: {output_dir}")
-            # Designs from inverse folding
-            self.steps.append(
-                PipelineStep(
-                    name="inverse_folding",
-                    config_path=args.config_dir
-                    / (
-                        "inverse_fold_only_solublempnn.yaml"
-                        if use_solublempnn
-                        else "inverse_fold_only.yaml"
-                    ),
-                    args=[
-                        f"output={output_dir}",
-                        f"data.cfg.yaml_path=[{', '.join(str(s) for s in args.design_spec)}]",
-                        f"trainer.devices={devices}",
-                        f"data.cfg.multiplicity={getattr(args, 'inverse_fold_num_sequences', 10)}",
-                        f"data.cfg.moldir={moldir}",
-                        f"data.num_workers={args.num_workers}",
-                        f"data.cfg.skip_existing={args.reuse}",
-                        f"data.cfg.output_dir={output_dir}",
-                    ]
-                    + inverse_fold_model_args
-                    + config_args_by_step.get("inverse_folding", []),
-                )
+            print(
+                f"Skipping design and inverse folding; using staged input designs in: {output_dir}"
             )
         else:
-            # Designs from diffusion model
-            self.steps.append(
-                PipelineStep(
-                    name="design",
-                    config_path=args.config_dir / "design.yaml",
-                    args=[
-                        f"output={output_dir}",
-                        f"data.cfg.yaml_path=[{', '.join(str(s) for s in args.design_spec)}]",
-                        f"trainer.devices={devices}",
-                        f"data.num_workers={args.num_workers}",
-                        f"data.cfg.skip_existing={args.reuse}",
-                        f"data.cfg.multiplicity={num_batches}",
-                        f"diffusion_samples={diffusion_batch_size}",
-                        f"override.use_kernels={use_kernels}",
-                        f"data.cfg.moldir={moldir}",
-                    ]
-                    + design_step_and_noise_scale_args
-                    + checkpoint_args
-                    + config_args_by_step["design"],
-                )
-            )
+            # Design generation
+            output_dir = args.output / "intermediate_designs"
+            print(f"Raw designs will be saved to: {output_dir}")
+            diffusion_batch_size = args.diffusion_batch_size
+            if diffusion_batch_size is None:
+                diffusion_batch_size = 1 if args.num_designs < 100 else 10
+            num_batches = math.ceil(args.num_designs / diffusion_batch_size)
+            print(f"Using diffusion batch size: {diffusion_batch_size}")
+            print(f"Number of diffusion batches: {num_batches}")
 
-            # Inverse folding of diffusion-generated backbones.
-            if not args.skip_inverse_folding:
-                if len(exclude_residues) > 0:
+            # Configure design checkpoint arguments.
+            checkpoint_args = []
+            # First checkpoint is specified differently than others.
+            first_checkpoint_path = get_artifact_path(args, args.design_checkpoints[0])
+            checkpoint_args.append(f"checkpoint={first_checkpoint_path}")
+            if len(args.design_checkpoints) > 1:
+                fraction_per_checkpoint = 1.0 / len(args.design_checkpoints)
+                checkpoint_args.append(
+                    f"override.checkpoints.first_checkpoint_num_samples={fraction_per_checkpoint}"
+                )
+                checkpoint_args.append(
+                    f"override.checkpoints.checkpoint_list=["
+                    + ",".join(
+                        f"{{'checkpoint': {{'num_samples': {fraction_per_checkpoint}, 'path': '{get_artifact_path(args, checkpoint)}'}}}}"
+                        for checkpoint in args.design_checkpoints[1:]
+                    )
+                    + "]"
+                )
+            design_step_and_noise_scale_args = []
+            if args.step_scale is not None:
+                design_step_and_noise_scale_args.append(
+                    f"override.diffusion_process_args.step_scale={args.step_scale}"
+                )
+                # Also disable the schedule when applying a fixed step scale
+                design_step_and_noise_scale_args.append(
+                    f"override.step_scale_schedule=null"
+                )
+            if args.noise_scale is not None:
+                design_step_and_noise_scale_args.append(
+                    f"override.diffusion_process_args.noise_scale={args.noise_scale}"
+                )
+                design_step_and_noise_scale_args.append(
+                    f"override.noise_scale_schedule=null"
+                )
+
+            inverse_fold_model_args = []
+            if args.only_inverse_fold or not args.skip_inverse_folding:
+                inverse_fold_avoid = (
+                    args.inverse_fold_avoid
+                    if args.inverse_fold_avoid is not None
+                    else (
+                        "C"
+                        if protocol
+                        in ["peptide-anything", "nanobody-anything", "antibody-anything"]
+                        else ""
+                    )
+                )
+                exclude_residues = [
+                    const.prot_letter_to_token[letter] for letter in inverse_fold_avoid
+                ]
+                restriction = f"[{', '.join(exclude_residues)}]"
+                if use_solublempnn:
+                    inverse_fold_model_args = [
+                        f"checkpoint={get_artifact_path(args, args.solublempnn_checkpoint)}",
+                        f"sampling_temperature={args.solublempnn_sampling_temperature}",
+                        f"inverse_fold_restriction={restriction}",
+                    ]
+                else:
+                    inverse_fold_model_args = [
+                        f"checkpoint={get_artifact_path(args, args.inverse_fold_checkpoint)}",
+                        f"override.use_kernels={use_kernels}",
+                        f"override.inverse_fold_args.inverse_fold_restriction={restriction}",
+                    ]
+
+            if args.only_inverse_fold:
+                if exclude_residues:
                     print(
                         f"Inverse fold will avoid the following residues: {exclude_residues}"
                     )
-
-                input_dir = output_dir
-                output_dir = args.output / "intermediate_designs_inverse_folded"
                 print(f"Inverse-folded designs will be saved to: {output_dir}")
+                # Designs from inverse folding
                 self.steps.append(
                     PipelineStep(
                         name="inverse_folding",
                         config_path=args.config_dir
                         / (
-                            "inverse_fold_solublempnn.yaml"
+                            "inverse_fold_only_solublempnn.yaml"
                             if use_solublempnn
-                            else "inverse_fold.yaml"
+                            else "inverse_fold_only.yaml"
                         ),
                         args=[
                             f"output={output_dir}",
-                            f"data.design_dir={input_dir}",
-                            f"data.cfg.multiplicity={args.inverse_fold_num_sequences}",
-                            f"data.cfg.num_workers={args.num_workers}",
-                            f"data.skip_existing={args.reuse}",
-                            f"data.skip_existing_kind=inverse_fold",
-                            f"data.cfg.moldir={moldir}",
+                            f"data.cfg.yaml_path=[{', '.join(str(s) for s in args.design_spec)}]",
                             f"trainer.devices={devices}",
+                            f"data.cfg.multiplicity={getattr(args, 'inverse_fold_num_sequences', 10)}",
+                            f"data.cfg.moldir={moldir}",
+                            f"data.num_workers={args.num_workers}",
+                            f"data.cfg.skip_existing={args.reuse}",
+                            f"data.cfg.output_dir={output_dir}",
                         ]
                         + inverse_fold_model_args
-                        + config_args_by_step["inverse_folding"],
+                        + config_args_by_step.get("inverse_folding", []),
+                    )
+                )
+            else:
+                # Designs from diffusion model
+                self.steps.append(
+                    PipelineStep(
+                        name="design",
+                        config_path=args.config_dir / "design.yaml",
+                        args=[
+                            f"output={output_dir}",
+                            f"data.cfg.yaml_path=[{', '.join(str(s) for s in args.design_spec)}]",
+                            f"trainer.devices={devices}",
+                            f"data.num_workers={args.num_workers}",
+                            f"data.cfg.skip_existing={args.reuse}",
+                            f"data.cfg.multiplicity={num_batches}",
+                            f"diffusion_samples={diffusion_batch_size}",
+                            f"override.use_kernels={use_kernels}",
+                            f"data.cfg.moldir={moldir}",
+                        ]
+                        + design_step_and_noise_scale_args
+                        + checkpoint_args
+                        + config_args_by_step["design"],
                     )
                 )
 
+                # Inverse folding of diffusion-generated backbones.
+                if not args.skip_inverse_folding:
+                    if len(exclude_residues) > 0:
+                        print(
+                            f"Inverse fold will avoid the following residues: {exclude_residues}"
+                        )
+
+                    input_dir = output_dir
+                    output_dir = args.output / "intermediate_designs_inverse_folded"
+                    print(f"Inverse-folded designs will be saved to: {output_dir}")
+                    self.steps.append(
+                        PipelineStep(
+                            name="inverse_folding",
+                            config_path=args.config_dir
+                            / (
+                                "inverse_fold_solublempnn.yaml"
+                                if use_solublempnn
+                                else "inverse_fold.yaml"
+                            ),
+                            args=[
+                                f"output={output_dir}",
+                                f"data.design_dir={input_dir}",
+                                f"data.cfg.multiplicity={args.inverse_fold_num_sequences}",
+                                f"data.cfg.num_workers={args.num_workers}",
+                                f"data.skip_existing={args.reuse}",
+                                f"data.skip_existing_kind=inverse_fold",
+                                f"data.cfg.moldir={moldir}",
+                                f"trainer.devices={devices}",
+                            ]
+                            + inverse_fold_model_args
+                            + config_args_by_step["inverse_folding"],
+                        )
+                    )
+
         # Folding
         input_dir = output_dir
-        self.steps.append(
-            PipelineStep(
-                name="folding",
-                config_path=args.config_dir / "fold.yaml",
-                args=[
-                    f"output={output_dir}",
-                    f"data.design_dir={input_dir}",
-                    f"trainer.devices={devices}",
-                    f"data.cfg.num_workers={args.num_workers}",
-                    f"data.skip_existing={args.reuse}",
-                    f"data.skip_existing_kind=folded",
-                    f"override.use_kernels={use_kernels}",
-                    f"checkpoint={get_artifact_path(args, args.folding_checkpoint)}",
-                    f"data.cfg.moldir={moldir}",
-                ]
-                + config_args_by_step["folding"],
+        if folding_backend == "nucleo":
+            nucleo_args = [
+                f"design_dir={input_dir}",
+                f"output={output_dir}",
+                f"data.cfg.moldir={moldir}",
+                f"skip_existing={args.reuse}",
+                f"model_name={args.nucleo_model_name}",
+                f"seed={args.nucleo_seed}",
+                f"num_samples={args.nucleo_num_samples}",
+                f"use_msa={args.nucleo_use_msa}",
+                f"nucleo_repo={json.dumps(str(args.nucleo_repo)) if args.nucleo_repo else 'null'}",
+                f"nucleo_python={json.dumps(str(args.nucleo_python)) if args.nucleo_python else 'null'}",
+                f"checkpoint_dir={json.dumps(str(args.nucleo_checkpoint_dir)) if args.nucleo_checkpoint_dir else 'null'}",
+            ]
+            parsed_rna_msa = parse_nucleo_rna_msa(args.nucleo_rna_msa)
+            if parsed_rna_msa:
+                for chain_id, msa_path in parsed_rna_msa.items():
+                    nucleo_args.append(
+                        f"rna_msa_map.{chain_id}={json.dumps(msa_path)}"
+                    )
+            self.steps.append(
+                PipelineStep(
+                    name="folding",
+                    config_path=args.config_dir / "fold_nucleo.yaml",
+                    args=nucleo_args + config_args_by_step["folding"],
+                )
             )
-        )
+        else:
+            self.steps.append(
+                PipelineStep(
+                    name="folding",
+                    config_path=args.config_dir / "fold.yaml",
+                    args=[
+                        f"output={output_dir}",
+                        f"data.design_dir={input_dir}",
+                        f"trainer.devices={devices}",
+                        f"data.cfg.num_workers={args.num_workers}",
+                        f"data.skip_existing={args.reuse}",
+                        f"data.skip_existing_kind=folded",
+                        f"override.use_kernels={use_kernels}",
+                        f"checkpoint={get_artifact_path(args, args.folding_checkpoint)}",
+                        f"data.cfg.moldir={moldir}",
+                    ]
+                    + config_args_by_step["folding"],
+                )
+            )
 
         # Design folding
         input_dir = output_dir
-        do_design_folding = protocol in ["protein-anything", "protein-small_molecule"]
+        do_design_folding = (
+            protocol in ["protein-anything", "protein-small_molecule"]
+            and folding_backend != "nucleo"
+        )
         if do_design_folding:
             self.steps.append(
                 PipelineStep(
@@ -1284,8 +1496,13 @@ class BinderDesignPipeline:
                 )
             )
 
-        # Analysis
-        if not use_affinity:
+        # ESMFold2 scoring & Analysis
+        use_esmfold2 = (
+            (not use_affinity)
+            and (not skip_esmfold2)
+            and (folding_backend != "nucleo")
+        )
+        if use_esmfold2:
             self.steps.append(
                 PipelineStep(
                     name="esmfold2_scoring",
@@ -1302,22 +1519,26 @@ class BinderDesignPipeline:
                 )
             )
 
+        analysis_args = [
+            f"design_dir={input_dir}",
+            f"data.skip_existing={args.reuse and (not use_esmfold2)}",
+            f"data.skip_existing_kind=analyzed",
+            f"esmfold2_metrics={use_esmfold2}",
+            f"data.cfg.moldir={moldir}",
+            f"designfolding_metrics={do_design_folding}",
+            f"delta_sasa_original={args.skip_inverse_folding}",
+            f"noncovalents_original={args.skip_inverse_folding}",
+            f"allatom_fold_metrics={args.skip_inverse_folding}",
+            f"site_contact_cutoff={args.site_contact_cutoff}",
+        ]
+        if args.site_residues is not None:
+            analysis_args.append(f"site_residues={json.dumps(args.site_residues)}")
+
         self.steps.append(
             PipelineStep(
                 name="analysis",
                 config_path=args.config_dir / "analysis.yaml",
-                args=[
-                    f"design_dir={input_dir}",
-                    f"data.skip_existing={args.reuse and use_affinity}",
-                    f"data.skip_existing_kind=analyzed",
-                    f"esmfold2_metrics={not use_affinity}",
-                    f"data.cfg.moldir={moldir}",
-                    f"designfolding_metrics={do_design_folding}",
-                    f"delta_sasa_original={args.skip_inverse_folding}",
-                    f"noncovalents_original={args.skip_inverse_folding}",
-                    f"allatom_fold_metrics={args.skip_inverse_folding}",
-                ]
-                + config_args_by_step["analysis"],
+                args=analysis_args + config_args_by_step["analysis"],
             )
         )
 
@@ -1331,6 +1552,8 @@ class BinderDesignPipeline:
             f"outdir={args.output}",
             f"from_inverse_folded={not args.skip_inverse_folding}",
             f"use_affinity={use_affinity}",
+            f"use_esmfold2={use_esmfold2}",
+            f"folding_backend={folding_backend}",
             f"filter_designfolding={do_design_folding}",
             f"budget={args.budget}",
         ]

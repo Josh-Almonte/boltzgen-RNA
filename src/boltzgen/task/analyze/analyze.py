@@ -141,6 +141,8 @@ class Analyze(Task):
         skip_specific_ids: List[str] = None,
         designfolding_metrics: bool = False,
         use_design_mask_for_target: bool = False,
+        site_residues: Optional[str] = None,
+        site_contact_cutoff: float = 5.0,
     ) -> None:
         """Initialize the task.
 
@@ -191,6 +193,8 @@ class Analyze(Task):
         self.slurm = slurm
         self.diversity_subset = diversity_subset
         self.use_design_mask_for_target = use_design_mask_for_target
+        self.site_residues = site_residues
+        self.site_contact_cutoff = site_contact_cutoff
 
         if design_dir is not None:
             self.init_datasets(design_dir, load_dataset=False)
@@ -1085,6 +1089,52 @@ class Analyze(Task):
                     feat_out[k] = torch.from_numpy(best_sample["coords"])
                 else:
                     feat_out[k] = feat[k]
+
+            # Refolded site-aware structural metrics
+            from boltzgen.task.analyze.site_scoring import (
+                compute_refolded_site_metrics_from_cifs,
+                compute_refolded_site_metrics_from_structures,
+                parse_site_residues_spec,
+            )
+
+            parsed_site_residues = (
+                parse_site_residues_spec(self.site_residues)
+                if self.site_residues is not None
+                else None
+            )
+            cif_path_refolded = self.refold_cif_dir / f"{feat['id']}.cif"
+            design_cif_path = Path(path) if path is not None else None
+            if (
+                design_cif_path is not None
+                and design_cif_path.is_file()
+                and cif_path_refolded.is_file()
+            ):
+                meta_npz = design_cif_path.with_suffix(".npz")
+                metrics.update(
+                    compute_refolded_site_metrics_from_cifs(
+                        design_cif_path,
+                        cif_path_refolded,
+                        site_residues=parsed_site_residues,
+                        metadata_npz=meta_npz if meta_npz.is_file() else None,
+                        contact_cutoff=self.site_contact_cutoff,
+                    )
+                )
+            elif "str_gen" in feat and feat["str_gen"] is not None:
+                refolded_structure, _, _ = Structure.from_feat(feat_out)
+                metrics.update(
+                    compute_refolded_site_metrics_from_structures(
+                        feat["str_gen"],
+                        refolded_structure,
+                        design_mask=feat["design_mask"].bool().numpy(),
+                        binding_type=(
+                            feat["binding_type"].numpy()
+                            if "binding_type" in feat
+                            else None
+                        ),
+                        site_residues=parsed_site_residues,
+                        contact_cutoff=self.site_contact_cutoff,
+                    )
+                )
             refold_atom_target_resolved_mask = (
                 (
                     feat_out["atom_to_token"].float()

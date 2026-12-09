@@ -1,0 +1,44 @@
+_target_: boltzgen.task.nucleo.task.NucleoFold
+
+design_dir: null
+output: null
+nucleo_repo: null
+nucleo_python: null
+checkpoint_dir: null
+model_name: nucleo_post_casp
+seed: 101
+num_samples: 1
+use_msa: false
+rna_msa_map: null
+use_target_template: true
+allow_missing_protein_msa: true
+skip_existing: false
+timeout_sec: 1800
+
+data:
+  _target_: boltzgen.task.predict.data_from_generated.FromGeneratedDataModule
+  cfg:
+    _target_: boltzgen.task.predict.data_from_generated.DataConfig
+    tokenizer:
+      _target_: boltzgen.data.tokenize.tokenizer.Tokenizer
+      atomize_modified_residues: false
+    featurizer:
+      _target_: boltzgen.data.feature.featurizer.Featurizer
+
+    suffix: .cif
+    suffix_metadata: .npz
+    suffix_native: _native.cif
+    samples_per_target: 1000000000000000
+    num_targets: 10000000000000
+    moldir: null
+
+    batch_size: 1
+    num_workers: 0
+    pin_memory: false
+    disulfide_prob: 1.0
+    disulfide_on: true
+  design_dir: ${design_dir}
+  target_templates: true
+  return_native: false
+  fail_if_no_designs: true
+  output_dir: null

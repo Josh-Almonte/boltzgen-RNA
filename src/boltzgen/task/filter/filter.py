@@ -43,6 +43,18 @@ from boltzgen.task.esmfold2.contract import (
 )
 
 
+def _has_finite_numeric(series: pd.Series) -> bool:
+    """Return True if a Series has at least one finite numeric/boolean entry."""
+    if len(series) == 0:
+        return False
+    if pd.api.types.is_bool_dtype(series):
+        return bool(series.notna().any())
+    if not pd.api.types.is_numeric_dtype(series):
+        return False
+    vals = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    return bool(np.isfinite(vals).any())
+
+
 def _chain_sequences(row: pd.Series, *, full: bool) -> dict[str, str]:
     """Read the established per-chain CSV fields, with a legacy-row fallback."""
     prefix = "full_sequence_" if full else "designed_sequence_"
@@ -190,6 +202,8 @@ class Filter(Task):
         top_budget: int = 10,
         outdir: str = None,
         use_affinity: bool = False,  # This changes the filtering metrics to metrics more amenable to small molecule binder design
+        use_esmfold2: bool | None = None,
+        folding_backend: str = "boltz2",
         esmfold2_redesign: bool = False,
         filter_cysteine: bool = True,  # This filters out all designs that have designed cysteins in them (prespecified cysteins in the design are not counted)
         from_inverse_folded: bool = True,  # This makes it so that we use the backbone refolding rmsd instead of the all-atom RMSD
@@ -213,10 +227,17 @@ class Filter(Task):
         super().__init__()
         assert modality in ["peptide", "antibody"]
         assert peptide_type in ["linear", "cyclic"]
+        if folding_backend not in ("boltz2", "nucleo"):
+            raise ValueError(
+                f"Invalid folding_backend: {folding_backend}. Must be 'boltz2' or 'nucleo'."
+            )
         self.design_dir = Path(design_dir)
         self.top_budget = top_budget
+        self.folding_backend = folding_backend
         self.use_affinity = use_affinity
-        self.use_esmfold2 = not use_affinity
+        self.use_esmfold2 = (
+            (not use_affinity) if use_esmfold2 is None else bool(use_esmfold2)
+        )
         if esmfold2_redesign and use_affinity:
             raise ValueError("ESMFold2 redesign scoring cannot use Boltz affinity")
         self.esmfold2_redesign = esmfold2_redesign
@@ -243,31 +264,47 @@ class Filter(Task):
         self.div_dir.mkdir(parents=True, exist_ok=True)
 
         # we want to maximize all these metrics
-        self.metrics: dict = {
-            "design_to_target_iptm": 1,
-            "design_ptm": 1,
-            "neg_min_design_to_target_pae": 1,
-            "plip_hbonds" + ("_refolded" if from_inverse_folded else ""): 2,
-            "plip_saltbridge" + ("_refolded" if from_inverse_folded else ""): 2,
-            "delta_sasa_refolded" if from_inverse_folded else "delta_sasa_original": 2,
-        }
+        plip_hbonds_col = "plip_hbonds" + ("_refolded" if from_inverse_folded else "")
+        plip_sb_col = "plip_saltbridge" + ("_refolded" if from_inverse_folded else "")
+        delta_sasa_col = (
+            "delta_sasa_refolded" if from_inverse_folded else "delta_sasa_original"
+        )
         if use_affinity:
             self.metrics: dict = {
                 "design_to_target_iptm": 1.1,
                 "design_ptm": 1.1,
                 "neg_min_design_to_target_pae": 1.1,
                 "affinity_probability_binary1": 1,
-                "plip_hbonds" + ("_refolded" if from_inverse_folded else ""): 2,
-                "plip_saltbridge" + ("_refolded" if from_inverse_folded else ""): 2,
-                "delta_sasa_refolded"
-                if from_inverse_folded
-                else "delta_sasa_original": 2,
+                plip_hbonds_col: 2,
+                plip_sb_col: 2,
+                delta_sasa_col: 2,
             }
-
+        elif self.use_esmfold2:
+            self.metrics: dict = {
+                "design_ptm": 1,
+                plip_hbonds_col: 2,
+                plip_sb_col: 2,
+                delta_sasa_col: 2,
+                self.esmfold2_score_key: 1,
+            }
+        elif self.folding_backend == "nucleo":
+            self.metrics: dict = {
+                "nucleo_design_to_target_iptm": 1,
+                "nucleo_plddt": 1,
+                "neg_nucleo_gpde": 1,
+                plip_hbonds_col: 2,
+                plip_sb_col: 2,
+                delta_sasa_col: 2,
+            }
         else:
-            del self.metrics["design_to_target_iptm"]
-            del self.metrics["neg_min_design_to_target_pae"]
-            self.metrics[self.esmfold2_score_key] = 1
+            self.metrics: dict = {
+                "design_to_target_iptm": 1,
+                "design_ptm": 1,
+                "neg_min_design_to_target_pae": 1,
+                plip_hbonds_col: 2,
+                plip_sb_col: 2,
+                delta_sasa_col: 2,
+            }
 
         # override metrics
         if not metrics_override is None:
@@ -467,7 +504,14 @@ class Filter(Task):
             df["neg_design_largest_hydrophobic_patch_refolded"] = -df[
                 "design_largest_hydrophobic_patch_refolded"
             ]
-        df["neg_min_interaction_pae"] = -df["min_interaction_pae"]
+        if "min_interaction_pae" in df:
+            df["neg_min_interaction_pae"] = -df["min_interaction_pae"]
+        if "nucleo_gpde" in df:
+            df["neg_nucleo_gpde"] = -df["nucleo_gpde"]
+        if "refolded_rna_aligned_peptide_bb_rmsd" in df:
+            df["neg_refolded_rna_aligned_peptide_bb_rmsd"] = -df[
+                "refolded_rna_aligned_peptide_bb_rmsd"
+            ]
         df["neg_filter_rmsd"] = -df["filter_rmsd"]
         df["neg_filter_rmsd_design"] = -df["filter_rmsd_design"]
         df["has_x"] = df["designed_sequence"].fillna("X").str.contains("X")
@@ -584,24 +628,70 @@ class Filter(Task):
             )
 
 
+    def _select_tiebreak_column(self) -> str | None:
+        if self.use_esmfold2 and self.esmfold2_score_key in self.df.columns:
+            return self.esmfold2_score_key
+        if self.folding_backend == "nucleo":
+            for candidate in (
+                "nucleo_plddt",
+                "nucleo_iptm",
+                "nucleo_design_to_target_iptm",
+            ):
+                if candidate in self.df.columns:
+                    return candidate
+        else:
+            for candidate in ("design_to_target_iptm", "design_iptm"):
+                if candidate in self.df.columns:
+                    return candidate
+        for col, weight in self.metrics.items():
+            if weight is not None and col in self.df.columns:
+                return col
+        return None
+
     def sort_df(self):
         rank_df = pd.DataFrame(index=self.df.index)
+        active_metrics = [
+            (col, weight) for col, weight in self.metrics.items() if weight is not None
+        ]
+        if not active_metrics:
+            raise ValueError(
+                "No active ranking metrics configured; keep at least one metric."
+            )
 
         # 1. For each row, compute its rank according to each metric
         # Scale the ranks by importance (divide by inverse_importance)
-        # Use the feature that we are ranking by AND the number of filters that a design passes. Thus the things that do not pass ass many filters (e.g. they dont pass all the filters) are at the end
-        for col, inverse_importance in self.metrics.items():
-            if self.metrics[col] is None:
-                continue
+        # Use the feature that we are ranking by AND the number of filters that a design passes. Thus the things that do not pass as many filters (e.g. they dont pass all the filters) are at the end
+        missing_counts = pd.Series(0, index=self.df.index, dtype=int)
+        for col, inverse_importance in active_metrics:
+            if col not in self.df.columns or (
+                len(self.df) > 0 and self.df[col].isna().all()
+            ):
+                raise ValueError(
+                    f"Ranking metric '{col}' is unavailable or all-NaN in metrics table "
+                    f"(folding_backend={self.folding_backend}). Remove it via "
+                    f"metrics_override (e.g. {col}=none) or rerun with a backend that provides it."
+                )
 
-            rank_df[f"rank_{col}"] = (
-                self.df[["num_filters_passed", col]]
-                .apply(tuple, axis=1)
-                .rank(method="min", ascending=False)
-                .astype(int)
-                / inverse_importance
-            )
-        self.df = pd.concat([self.df, rank_df], axis=1)
+            col_values = pd.to_numeric(self.df[col], errors="coerce").astype(float)
+            missing_counts += col_values.isna().astype(int)
+            if len(self.df) == 0:
+                rank_df[f"rank_{col}"] = pd.Series(dtype=float, index=self.df.index)
+            else:
+                # Replace partial NaNs with -inf so they deterministically receive
+                # worst rank within their num_filters_passed tier without NaN tuple UB.
+                safe_values = col_values.fillna(-np.inf)
+                rank_keys = pd.Series(
+                    list(zip(self.df["num_filters_passed"], safe_values)),
+                    index=self.df.index,
+                )
+                rank_df[f"rank_{col}"] = (
+                    rank_keys.rank(method="min", ascending=False).astype(int)
+                    / inverse_importance
+                )
+
+        for rank_col in rank_df.columns:
+            self.df[rank_col] = rank_df[rank_col]
+        self.df["missing_ranking_metric_count"] = missing_counts
 
         # 2. For each row, find the max (worst) rank across the metrics.
         # This single value determines its final rank group.
@@ -610,30 +700,37 @@ class Filter(Task):
         # 3. Sort by this new max_rank and then create the final dense rank,
         # which is equivalent to the original 'rank_counter'.
         self.df = self.df.sort_values("max_rank")
-        self.df["secondary_rank"] = self.df["max_rank"].rank(method="dense").astype(int)
+        if len(self.df) > 0:
+            self.df["secondary_rank"] = (
+                self.df["max_rank"].rank(method="dense").astype(int)
+            )
+        else:
+            self.df["secondary_rank"] = pd.Series(dtype=int, index=self.df.index)
 
-        # sort by ranking and resolve ties via design_iptm
-        self.df = self.df.sort_values(
-            by=[
-                "secondary_rank",
-                self.esmfold2_score_key
-                if self.use_esmfold2
-                else (
-                    "design_to_target_iptm"
-                    if "design_to_target_iptm" in self.df
-                    else "design_iptm"
-                ),
-            ],
-            ascending=[True, False],
-        )
+        # sort by ranking and resolve ties via backend-appropriate tie-breaker
+        tiebreak_col = self._select_tiebreak_column()
+        if tiebreak_col is not None:
+            self.df = self.df.sort_values(
+                by=["secondary_rank", tiebreak_col],
+                ascending=[True, False],
+                na_position="last",
+            )
+        else:
+            self.df = self.df.sort_values(by=["secondary_rank"], ascending=[True])
 
         self.df["final_rank"] = np.arange(1, len(self.df) + 1)
-        self.df["quality_score"] = 1 - (self.df["final_rank"] - 1) / (len(self.df) - 1)
+        if len(self.df) <= 1:
+            self.df["quality_score"] = np.ones(len(self.df), dtype=float)
+        else:
+            self.df["quality_score"] = 1 - (self.df["final_rank"] - 1) / (
+                len(self.df) - 1
+            )
 
         # Reorder columns
         priority_col_candidates = [
             "id",
             "final_rank",
+            "folding_backend",
             "designed_sequence",
             "designed_chain_sequence",
             "num_design",
@@ -643,6 +740,19 @@ class Filter(Task):
             "esmfold2_design_to_target_ipsae",
             "esmfold2_target_to_design_ipsae",
             "affinity_probability_binary1",
+            "nucleo_design_to_target_iptm",
+            "nucleo_plddt",
+            "nucleo_iptm",
+            "nucleo_ptm",
+            "nucleo_ptm_rna",
+            "nucleo_gpde",
+            "nucleo_ranking_score",
+            "refolded_rna_aligned_peptide_bb_rmsd",
+            "refolded_rna_align_rmsd",
+            "refolded_site_rna_contact_fraction",
+            "refolded_site_contact_precision",
+            "refolded_site_contact_count",
+            "refolded_rna_contact_count",
             "design_to_target_iptm"
             if "design_to_target_iptm" in self.df
             else "design_iptm",
@@ -653,7 +763,7 @@ class Filter(Task):
             "filter_rmsd",
             "designfolding-filter_rmsd"
             if "designfolding-filter_rmsd" in self.df
-            else "filter_rmsd"
+            else "filter_rmsd",
             "plip_saltbridge" + ("_refolded" if self.from_inverse_folded else ""),
             "plip_hbonds" + ("_refolded" if self.from_inverse_folded else ""),
             "delta_sasa_refolded",
@@ -664,7 +774,9 @@ class Filter(Task):
             "helix",
             "sheet",
         ]
-        priority_cols = [c for c in priority_col_candidates if c in self.df.columns]
+        priority_cols = list(
+            dict.fromkeys(c for c in priority_col_candidates if c in self.df.columns)
+        )
 
         other_cols = [col for col in self.df.columns if col not in priority_cols]
         new_column_order = priority_cols + other_cols
@@ -802,12 +914,37 @@ class Filter(Task):
         return sorted(selected)
 
     def prepare_visualization(self):
+        nucleo_and_site_metrics = [
+            "nucleo_design_to_target_iptm",
+            "nucleo_plddt",
+            "nucleo_iptm",
+            "nucleo_ptm",
+            "nucleo_ptm_rna",
+            "nucleo_gpde",
+            "nucleo_ranking_score",
+            "nucleo_design_plddt",
+            "nucleo_rna_plddt",
+            "refolded_rna_aligned_peptide_bb_rmsd",
+            "refolded_rna_align_rmsd",
+            "refolded_site_rna_contact_fraction",
+            "refolded_site_contact_precision",
+            "refolded_site_contact_count",
+            "refolded_rna_contact_count",
+        ]
+        present_nucleo_site = [
+            m for m in nucleo_and_site_metrics if m in self.df.columns
+        ]
+
         summary_metrics = [
             "num_design",
             "filter_rmsd",
-            "designfolding-filter_rmsd"
-            if "designfolding-filter_rmsd" in self.df
-            else "filter_rmsddesign_ptm",
+            *(
+                ["designfolding-filter_rmsd"]
+                if "designfolding-filter_rmsd" in self.df
+                else []
+            ),
+            *present_nucleo_site,
+            "design_ptm",
             "design_iptm",
             "design_to_target_iptm"
             if "design_to_target_iptm" in self.df
@@ -831,6 +968,7 @@ class Filter(Task):
         # Scatter pairs (each will be one page)
         extra_pairs = [
             ("num_design", "rank"),
+            *[("num_design", m) for m in present_nucleo_site],
             (
                 "num_design",
                 "plip_saltbridge" + ("_refolded" if self.from_inverse_folded else ""),
@@ -896,9 +1034,13 @@ class Filter(Task):
         hist_metrics = [
             "num_design",
             "filter_rmsd",
-            "designfolding-filter_rmsd"
-            if "designfolding-filter_rmsd" in self.df
-            else "filter_rmsddesign_ptm",
+            *(
+                ["designfolding-filter_rmsd"]
+                if "designfolding-filter_rmsd" in self.df
+                else []
+            ),
+            *present_nucleo_site,
+            "design_ptm",
             "design_to_target_iptm"
             if "design_to_target_iptm" in self.df
             else "design_iptm",
@@ -926,19 +1068,26 @@ class Filter(Task):
         if not self.from_inverse_folded:
             hist_metrics.append("delta_sasa_original")
 
+        summary_metrics = list(dict.fromkeys(summary_metrics))
         hist_metrics = list(dict.fromkeys(hist_metrics))
         extra_pairs = list(dict.fromkeys(extra_pairs))
 
         # Prepend any active ranking metrics not already in the lists
-        extra_ranking = [m for m in self.metrics if m in self.df.columns and m not in hist_metrics]
-        hist_metrics = extra_ranking + hist_metrics
-        summary_metrics = extra_ranking + summary_metrics
-        extra_pairs = [("num_design", m) for m in extra_ranking] + extra_pairs
+        extra_ranking = [
+            m
+            for m, w in self.metrics.items()
+            if w is not None and m in self.df.columns and m not in hist_metrics
+        ]
+        hist_metrics = list(dict.fromkeys(extra_ranking + hist_metrics))
+        summary_metrics = list(dict.fromkeys(extra_ranking + summary_metrics))
+        extra_pairs = list(
+            dict.fromkeys([("num_design", m) for m in extra_ranking] + extra_pairs)
+        )
 
         if self.use_affinity:
             summary_metrics.insert(2, "affinity_probability_binary1")
             hist_metrics.insert(2, "affinity_probability_binary1")
-        else:
+        elif self.use_esmfold2:
             # Keep legacy Boltz confidence columns in the CSV for diagnostics,
             # but present the score that actually selects polymer binders.
             interface_columns = {
@@ -962,7 +1111,24 @@ class Filter(Task):
                 and p != ("num_design", self.esmfold2_score_key)
             ]
 
-        avail = [m for m in summary_metrics if m in self.df.columns]
+        avail = [
+            m
+            for m in summary_metrics
+            if m in self.df.columns and _has_finite_numeric(self.df[m])
+        ]
+        hist_metrics = [
+            m
+            for m in hist_metrics
+            if m in self.df.columns and _has_finite_numeric(self.df[m])
+        ]
+        extra_pairs = [
+            (x, y)
+            for x, y in extra_pairs
+            if x in self.df.columns
+            and y in self.df.columns
+            and _has_finite_numeric(self.df[x])
+            and _has_finite_numeric(self.df[y])
+        ]
         base_rows = [
             ["Num designs", len(self.df), "-"],
         ]
@@ -1095,6 +1261,21 @@ class Filter(Task):
                     ["esmfold2_design_to_target_ipsae", "Directional ipSAE, designed polymer toward the selected target"],
                     ["esmfold2_target_to_design_ipsae", "Directional ipSAE, selected target toward the designed polymer"],
                 ]
+
+        if self.folding_backend == "nucleo":
+            nucleo_expl_rows = [
+                ["nucleo_plddt", "Nucleo mean predicted LDDT across the complex (higher = better)"],
+                ["nucleo_iptm", "Nucleo predicted interface TM score (higher = better)"],
+                ["nucleo_design_to_target_iptm", "Nucleo design-to-target predicted interface TM score (higher = better)"],
+                ["nucleo_gpde", "Nucleo global predicted distance error (lower = better)"],
+                ["refolded_rna_aligned_peptide_bb_rmsd", "Peptide backbone RMSD after RNA alignment on refolded complex (lower = better)"],
+                ["refolded_rna_align_rmsd", "RNA alignment RMSD between design and refolded complex (lower = better)"],
+                ["refolded_site_rna_contact_fraction", "Fraction of specified RNA site residues contacted by refolded binder (higher = better)"],
+                ["refolded_site_contact_precision", "Fraction of refolded RNA contacts that lie inside the specified binding site (higher = better)"],
+            ]
+            csv_expl_rows[5:5] = [
+                row for row in nucleo_expl_rows if row[0] in self.df.columns
+            ]
 
         return (
             hist_metrics,
@@ -1278,52 +1459,54 @@ class Filter(Task):
         )
 
         filters_df = pd.DataFrame(self.filters)
-        filters_df["Pass"] = 0
-        for i, filter in enumerate(self.filters):
-            filters_df.at[i, "Pass"] = self._filter_pass_mask(filter).sum()
+        if len(filters_df) > 0:
+            filters_df["Pass"] = 0
+            for i, filter in enumerate(self.filters):
+                filters_df.at[i, "Pass"] = self._filter_pass_mask(filter).sum()
 
-        fig_height = 0.4 * len(filters_df) + 2
-        fig, ax = plt.subplots(figsize=(8.5, fig_height))
-        ax.axis("off")
-        ax.text(
-            0.5,
-            1.0,
-            "Filtering Criteria",
-            fontsize=14,
-            ha="center",
-            va="bottom",
-            transform=ax.transAxes,
-        )
-        table = ax.table(
-            cellText=filters_df.values,
-            colLabels=filters_df.columns.tolist(),
-            loc="center",
-        )
-        table.auto_set_font_size(False)
-        table.set_fontsize(8)
-        table.scale(1, 1.2)
-        show(fig)
-        fig_height = 0.4 * len(metric_rows) + 1
-        fig, ax = plt.subplots(figsize=(8.5, fig_height))
-        ax.axis("off")
-        ax.text(
-            0.5,
-            1.0,
-            "Sorting Criteria",
-            fontsize=14,
-            ha="center",
-            va="bottom",
-            transform=ax.transAxes,
-        )
-        table = ax.table(
-            cellText=metric_rows,
-            colLabels=["Metric", "Inverse Importance"],
-            loc="center",
-        )
-        table.auto_set_font_size(False)
-        table.set_fontsize(8)
-        table.scale(1, 1.2)
-        show(fig)
+            fig_height = 0.4 * len(filters_df) + 2
+            fig, ax = plt.subplots(figsize=(8.5, fig_height))
+            ax.axis("off")
+            ax.text(
+                0.5,
+                1.0,
+                "Filtering Criteria",
+                fontsize=14,
+                ha="center",
+                va="bottom",
+                transform=ax.transAxes,
+            )
+            table = ax.table(
+                cellText=filters_df.values,
+                colLabels=filters_df.columns.tolist(),
+                loc="center",
+            )
+            table.auto_set_font_size(False)
+            table.set_fontsize(8)
+            table.scale(1, 1.2)
+            show(fig)
+        if metric_rows:
+            fig_height = 0.4 * len(metric_rows) + 1
+            fig, ax = plt.subplots(figsize=(8.5, fig_height))
+            ax.axis("off")
+            ax.text(
+                0.5,
+                1.0,
+                "Sorting Criteria",
+                fontsize=14,
+                ha="center",
+                va="bottom",
+                transform=ax.transAxes,
+            )
+            table = ax.table(
+                cellText=metric_rows,
+                colLabels=["Metric", "Inverse Importance"],
+                loc="center",
+            )
+            table.auto_set_font_size(False)
+            table.set_fontsize(8)
+            table.scale(1, 1.2)
+            show(fig)
 
         section_page(
             "Results Summary – Aggregate statistics",
@@ -1422,7 +1605,10 @@ class Filter(Task):
             if x in self.df.columns and y in self.df.columns:
                 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.5, 4.5))
                 self._scatter_plus(ax1, self.df, x, y, "All samples")
-                if self.df["pass_filter_rmsd_filter"].sum() > 0:
+                if (
+                    "pass_filter_rmsd_filter" in self.df.columns
+                    and self.df["pass_filter_rmsd_filter"].sum() > 0
+                ):
                     self._scatter_plus(
                         ax2,
                         self.df[self.df["pass_filter_rmsd_filter"]],
@@ -1447,7 +1633,10 @@ class Filter(Task):
             self._hist_plus(
                 ax1, self.df[m], self.df[: self.top_budget][m], self.df_div[m], m, ""
             )
-            if self.df["pass_filter_rmsd_filter"].sum() > 0:
+            if (
+                "pass_filter_rmsd_filter" in self.df.columns
+                and self.df["pass_filter_rmsd_filter"].sum() > 0
+            ):
                 self._hist_plus(
                     ax2,
                     self.df[self.df["pass_filter_rmsd_filter"]][m],

@@ -95,7 +95,56 @@ def make_histogram(
     return fig
 
 
+NUCLEO_CONFIDENCE_KEYS = (
+    "nucleo_plddt",
+    "nucleo_ptm",
+    "nucleo_ptm_rna",
+    "nucleo_iptm",
+    "nucleo_gpde",
+    "nucleo_ranking_score",
+    "nucleo_has_clash",
+    "nucleo_design_plddt",
+    "nucleo_rna_plddt",
+    "nucleo_design_ptm",
+    "nucleo_target_ptm",
+    "nucleo_design_to_target_iptm",
+    "nucleo_design_to_target_gpde",
+)
+
+NUCLEO_PROVENANCE_KEYS = (
+    "nucleo_checkpoint",
+    "nucleo_model_name",
+    "nucleo_seed",
+    "nucleo_num_samples",
+    "nucleo_runtime_sec",
+)
+
+
 def get_best_folding_sample(folded):
+    backend = (
+        str(np.asarray(folded["folding_backend"]).item())
+        if "folding_backend" in folded
+        else "boltz2"
+    )
+    if backend == "nucleo":
+        if "nucleo_plddt" in folded:
+            plddt = np.asarray(folded["nucleo_plddt"], dtype=float)
+            if plddt.ndim > 0 and len(plddt) > 1 and np.isfinite(plddt).any():
+                best_idx = int(np.nanargmax(plddt))
+            else:
+                best_idx = 0
+        else:
+            best_idx = 0
+
+        best_sample = {"folding_backend": "nucleo"}
+        for k in NUCLEO_CONFIDENCE_KEYS:
+            if k in folded:
+                arr = np.asarray(folded[k])
+                val = arr.item() if arr.ndim == 0 else arr[best_idx].item()
+                best_sample[k] = float(val)
+        best_sample["coords"] = folded["coords"][best_idx]
+        return best_sample
+
     confidence = 0.8 * folded["design_to_target_iptm"] + 0.2 * folded["design_ptm"]
     best_idx = np.argmax(confidence)
 
@@ -161,20 +210,37 @@ def get_fold_metrics(
         metrics["designability_lddt_90"] = bool(metrics["lddt_intra_design"] >= 0.9)
 
     # metrics without prefix (backbone only is the same as all atom)
-    # TODO: remove the "if k in best_sample"
-    confs = {k: best_sample[k] for k in const.eval_keys_confidence if k in best_sample}
-    confs["min_interaction_pae<1.5"] = bool(confs["min_interaction_pae"] <= 1.5)
-    confs["min_interaction_pae<2"] = bool(confs["min_interaction_pae"] <= 2.0)
-    confs["min_interaction_pae<2.5"] = bool(confs["min_interaction_pae"] <= 2.5)
-    confs["min_interaction_pae<3"] = bool(confs["min_interaction_pae"] <= 3)
-    confs["min_interaction_pae<4"] = bool(confs["min_interaction_pae"] <= 4)
-    confs["min_interaction_pae<5"] = bool(confs["min_interaction_pae"] <= 5)
-    confs["design_ptm>80"] = bool(confs["design_ptm"] >= 0.8)
-    confs["design_ptm>75"] = bool(confs["design_ptm"] >= 0.75)
-    confs["design_iptm>80"] = bool(confs["design_iptm"] >= 0.8)
-    confs["design_iptm>70"] = bool(confs["design_iptm"] >= 0.7)
-    confs["design_iptm>60"] = bool(confs["design_iptm"] >= 0.6)
-    confs["design_iptm>50"] = bool(confs["design_iptm"] >= 0.5)
+    confs = {"folding_backend": best_sample.get("folding_backend", "boltz2")}
+    for k in const.eval_keys_confidence:
+        if k in best_sample:
+            confs[k] = best_sample[k]
+
+    if "min_interaction_pae" in confs and np.isfinite(confs["min_interaction_pae"]):
+        val = confs["min_interaction_pae"]
+        confs["min_interaction_pae<1.5"] = bool(val <= 1.5)
+        confs["min_interaction_pae<2"] = bool(val <= 2.0)
+        confs["min_interaction_pae<2.5"] = bool(val <= 2.5)
+        confs["min_interaction_pae<3"] = bool(val <= 3)
+        confs["min_interaction_pae<4"] = bool(val <= 4)
+        confs["min_interaction_pae<5"] = bool(val <= 5)
+    if "design_ptm" in confs and np.isfinite(confs["design_ptm"]):
+        val = confs["design_ptm"]
+        confs["design_ptm>80"] = bool(val >= 0.8)
+        confs["design_ptm>75"] = bool(val >= 0.75)
+    if "design_iptm" in confs and np.isfinite(confs["design_iptm"]):
+        val = confs["design_iptm"]
+        confs["design_iptm>80"] = bool(val >= 0.8)
+        confs["design_iptm>70"] = bool(val >= 0.7)
+        confs["design_iptm>60"] = bool(val >= 0.6)
+        confs["design_iptm>50"] = bool(val >= 0.5)
+
+    for k in NUCLEO_CONFIDENCE_KEYS:
+        if k in best_sample:
+            confs[k] = best_sample[k]
+    for k in NUCLEO_PROVENANCE_KEYS:
+        if k in folded:
+            arr = np.asarray(folded[k])
+            confs[k] = arr.item() if arr.ndim == 0 else arr[0].item()
 
     prefixed_metrics = {f"{prefix}{k}": v for k, v in metrics.items()}
     prefixed_metrics.update(confs)
@@ -441,7 +507,7 @@ def vendi_scores(
                     else 0.0,
                 }
             )
-        if compute_iptms:
+        if compute_iptms and all("design_iptm>80" in m for m in all_metrics):
             mask_80 = np.array([m[f"design_iptm>80"] for m in all_metrics])
             mask_70 = np.array([m[f"design_iptm>70"] for m in all_metrics])
             mask_60 = np.array([m[f"design_iptm>60"] for m in all_metrics])
@@ -470,7 +536,9 @@ def vendi_scores(
                     else 0.0,
                 }
             )
-        if compute_min_int_paes:
+        if compute_min_int_paes and all(
+            "min_interaction_pae<1.5" in m for m in all_metrics
+        ):
             mask_15 = np.array([m[f"min_interaction_pae<1.5"] for m in all_metrics])
             mask_2 = np.array([m[f"min_interaction_pae<2"] for m in all_metrics])
             mask_25 = np.array([m[f"min_interaction_pae<2.5"] for m in all_metrics])
